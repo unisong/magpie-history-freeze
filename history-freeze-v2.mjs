@@ -118,6 +118,11 @@ function describe(item) {
     result.side = 'model';
     return result;
   }
+  if (item.type === 'agent_message') {
+    result.side = 'user';
+    result.barrier = !contentIsText(item.content);
+    return result;
+  }
   if (['user', 'assistant'].includes(item.role) && (!item.type || item.type === 'message')) {
     result.side = item.role === 'assistant' ? 'model' : 'user';
     result.barrier = !contentIsText(item.content);
@@ -188,13 +193,17 @@ function dependencySpans(items) {
     else spans.push({ start: Math.min(index, ...targets), end: Math.max(index, ...targets), barrier: true });
   }
   let nextModelAction = -1;
+  let seenSubsequentUser = false;
   for (let index = items.length - 1; index >= 0; index--) {
     const item = items[index];
     const itemSide = describe(item).side;
-    if (itemSide === 'user') nextModelAction = -1;
+    if (itemSide === 'user') {
+      nextModelAction = -1;
+      seenSubsequentUser = true;
+    }
     if (item?.type === 'reasoning') {
       if (nextModelAction >= 0) spans.push({ start: index, end: nextModelAction });
-      else spans.push({ start: index, end: index, barrier: true });
+      else if (!seenSubsequentUser) spans.push({ start: index, end: index, barrier: true });
     } else if (itemSide === 'model') {
       nextModelAction = index;
     }
@@ -319,7 +328,7 @@ export function countModelTurns(input) {
   for (const item of input) {
     const side = describe(item).side;
     if (side === 'model' && prior !== 'model') turns++;
-    if (side) prior = side;
+    prior = side;
   }
   return turns;
 }

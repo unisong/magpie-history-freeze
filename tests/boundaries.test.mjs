@@ -129,3 +129,95 @@ test('block numbers and exact hard wire sizes stay correct across 9/10', () => {
   assert.deepEqual(constrained.body.input.filter(isFrozenBlock), blocks);
   assert.deepEqual(unpack(constrained.body.input), input);
 });
+
+function agentMessage(id, text = `Message Type: MESSAGE\nPayload:\nupdate ${id}`) {
+  return {
+    type: 'agent_message',
+    id: `amsg_${id}`,
+    author: '/root/worker',
+    recipient: '/root',
+    content: [{ type: 'input_text', text }],
+  };
+}
+
+function multiAgentHistory(count) {
+  const input = [user('FIRST_MULTI_AGENT_GOAL')];
+  for (let i = 0; i < count; i++) {
+    if (i > 0 && i % 3 === 0) {
+      // Simulate Codex delivering an async subagent message right after a reasoning item.
+      input.push(
+        { type: 'reasoning', id: `rs_pre_${i}`, summary: [{ type: 'summary_text', text: `thinking ${i}` }], encrypted_content: `enc_${i}` },
+        agentMessage(i),
+      );
+    }
+    input.push(
+      { type: 'reasoning', id: `rs_${i}`, summary: [{ type: 'summary_text', text: `step ${i}` }], encrypted_content: `enc_step_${i}` },
+      call(`ma_${i}`),
+      result(`ma_${i}`),
+    );
+  }
+  return input;
+}
+
+test('Codex agent_message and interrupted historical reasoning fold cleanly with zero leaked turns', () => {
+  const input = multiAgentHistory(105);
+  const r = prepare({ input });
+  assert.equal(r.ok, true, JSON.stringify(r.violations));
+  const out = r.body.input;
+  const lastFrozen = out.findLastIndex(isFrozenBlock);
+  assert.ok(lastFrozen >= 0);
+  // No model turns may leak before the last frozen block.
+  assert.equal(countModelTurns(out.slice(0, lastFrozen + 1)), 0);
+  assert.ok(countModelTurns(out) <= 65);
+  assert.ok(!JSON.stringify(out.slice(0, lastFrozen + 1)).includes('encrypted_content'));
+  assert.equal(out.filter((it) => it.type === 'agent_message' && out.indexOf(it) < lastFrozen).length, 0);
+  assert.deepEqual(prepare(r.body).body, r.body);
+});
+
+test('multi-agent history append across windows preserves frozen block prefix stability', () => {
+  let previous = [];
+  for (const count of [60, 80, 105, 130, 160]) {
+    const r = prepare({ input: multiAgentHistory(count) });
+    assert.equal(r.ok, true, JSON.stringify(r.violations));
+    assert.ok(countModelTurns(r.body.input) < 65);
+    const blocks = r.body.input.filter(isFrozenBlock).map((b) => JSON.stringify(b));
+    assert.deepEqual(blocks.slice(0, previous.length), previous);
+    previous = blocks;
+  }
+});
+
+test('agent_message with an image attachment stays a native barrier', () => {
+  const imageAgentMsg = {
+    type: 'agent_message',
+    id: 'amsg_img',
+    author: '/root/worker',
+    recipient: '/root',
+    content: [{ type: 'input_text', text: 'screenshot attached' }, { type: 'input_image', file_id: 'file_agent_img' }],
+  };
+  const input = [user('start'), ...history(30, 'a').slice(1), imageAgentMsg, ...history(75, 'b').slice(1)];
+  const r = prepare({ input });
+  assert.equal(r.ok, true, JSON.stringify(r.violations));
+  assert.ok(r.body.input.includes(imageAgentMsg));
+  assert.deepEqual(unpack(r.body.input), input);
+});
+
+test('trailing unresolved reasoning remains protected in native tail', () => {
+  const trailing = { type: 'reasoning', id: 'rs_trailing', summary: [{ type: 'summary_text', text: 'still thinking' }], encrypted_content: 'keep_me' };
+  const input = [...history(70), trailing];
+  const r = prepare({ input });
+  assert.equal(r.ok, true, JSON.stringify(r.violations));
+  assert.deepEqual(r.body.input.at(-1), trailing);
+});
+
+test('countModelTurns resets across non-model side:null items to avoid undercounting strict upstreams', () => {
+  const input = [
+    { type: 'reasoning', summary: [] },
+    { role: 'developer', content: 'mid-turn notice' },
+    call('c1'),
+    result('c1'),
+    { type: 'reasoning', summary: [] },
+    { type: 'future_unknown_event', payload: 'x' },
+    { role: 'assistant', type: 'message', content: 'done' },
+  ];
+  assert.equal(countModelTurns(input), 4);
+});
