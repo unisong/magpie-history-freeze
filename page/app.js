@@ -1,33 +1,56 @@
-const METRIC_LABELS = {
-  model_turns: '模型轮数',
-  model_items: '模型条目',
-  total_items: '总条数',
-  estimated_tokens: '估算 Token',
-};
+(function () {
+  'use strict';
 
-const DEFAULT_POLICY = {
-  measuredLimit: 100,
-  primaryMetric: 'model_turns',
-  maxBlockTextBytes: 24 * 1024,
-  hardTotalItems: null,
-  hardSingleMsgBytes: null,
-  hardBodyBytes: null,
-  hardTokenLimit: null,
-};
+  const {
+    THEME_STORAGE_KEY,
+    PIN_STORAGE_KEY,
+    METRIC_LABELS,
+    DEFAULT_POLICY,
+    POLICY_PRESETS,
+    positiveInt,
+    normalizeThemeMode,
+    resolveEffectiveTheme,
+    nextThemeMode,
+    themeMeta,
+    normalizeFilterMode,
+    buildProviderRows,
+    normalizePolicy,
+    policiesEqual,
+    isPolicyCustomized,
+    serializePolicy,
+    derivePreview,
+    matchingPresetId,
+  } = globalThis.HistoryFreezeViewModel;
+
+const BRIDGE_TIMEOUT_MS = 12000;
 
 const el = {
   list: document.querySelector('#providers'),
   skeleton: document.querySelector('#skeleton'),
   empty: document.querySelector('#empty'),
   noMatch: document.querySelector('#no-match'),
+  noMatchTitle: document.querySelector('#no-match-title'),
+  noMatchSub: document.querySelector('#no-match-sub'),
+  resetFilter: document.querySelector('#reset-filter'),
   errorState: document.querySelector('#error-state'),
   toolbar: document.querySelector('#toolbar'),
+  filterButtons: [...document.querySelectorAll('#filter-tabs .filter-pill')],
+  filterDirtyBtn: document.querySelector('#filter-dirty'),
+  countAll: document.querySelector('#count-all'),
+  countEnabled: document.querySelector('#count-enabled'),
+  countDisabled: document.querySelector('#count-disabled'),
+  countDirty: document.querySelector('#count-dirty'),
+  pinEnabled: document.querySelector('#pin-enabled'),
+  visibleHint: document.querySelector('#visible-hint'),
   searchWrap: document.querySelector('#search-wrap'),
   search: document.querySelector('#search'),
+  searchClear: document.querySelector('#search-clear'),
   selectAll: document.querySelector('#select-all'),
   clearAll: document.querySelector('#clear-all'),
   statPill: document.querySelector('#stat-pill'),
   count: document.querySelector('#selection-count'),
+  themeToggle: document.querySelector('#theme-toggle'),
+  themeLabel: document.querySelector('#theme-label'),
   refresh: document.querySelector('#refresh'),
   retry: document.querySelector('#retry'),
   actionBar: document.querySelector('#action-bar'),
@@ -41,10 +64,15 @@ const el = {
   policyPanel: document.querySelector('#policy-panel'),
   policyBadge: document.querySelector('#policy-badge'),
   policySummary: document.querySelector('#policy-summary'),
+  presetButtons: [...document.querySelectorAll('#preset-group .preset-btn')],
   budgetFormula: document.querySelector('#budget-formula'),
   barHard: document.querySelector('#bar-hard'),
   barBlock: document.querySelector('#bar-block'),
   barKeep: document.querySelector('#bar-keep'),
+  tickBlock: document.querySelector('#tick-block'),
+  tickTrigger: document.querySelector('#tick-trigger'),
+  tickHard: document.querySelector('#tick-hard'),
+  tickLimit: document.querySelector('#tick-limit'),
   legBlock: document.querySelector('#leg-block'),
   legKeep: document.querySelector('#leg-keep'),
   legTrigger: document.querySelector('#leg-trigger'),
@@ -68,18 +96,59 @@ const el = {
 
 let providers = [];
 let savedProviders = new Set();
+let draftProviders = new Set();
+let anchorProviders = new Set();
 let savedPolicy = { ...DEFAULT_POLICY };
 let draftPolicy = { ...DEFAULT_POLICY };
 let loading = false;
 let saving = false;
 let loadFailed = false;
+let hasLoadedOnce = false;
 let query = '';
-const rowControls = new Map();
+let filterMode = 'all';
+let pinEnabledFirst = readStoredBool(PIN_STORAGE_KEY, true);
+let themeMode = readStoredThemeMode();
+let lastView = null;
 
-function positiveInt(value, fallback = null) {
-  if (value === null || value === undefined || value === '') return fallback;
-  const n = Number(value);
-  return Number.isInteger(n) && n > 0 ? n : fallback;
+const colorSchemeMedia = typeof window.matchMedia === 'function'
+  ? window.matchMedia('(prefers-color-scheme: dark)')
+  : null;
+
+function readStoredThemeMode() {
+  try {
+    return normalizeThemeMode(localStorage.getItem(THEME_STORAGE_KEY));
+  } catch {
+    return 'auto';
+  }
+}
+
+function readStoredBool(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw === 'true') return true;
+    if (raw === 'false') return false;
+  } catch {}
+  return fallback;
+}
+
+function applyTheme(mode, { persist = false } = {}) {
+  themeMode = normalizeThemeMode(mode);
+  const systemDark = Boolean(colorSchemeMedia?.matches);
+  const effective = resolveEffectiveTheme(themeMode, systemDark);
+  const meta = themeMeta(themeMode, effective, systemDark);
+
+  document.documentElement.dataset.theme = effective;
+  document.documentElement.dataset.themeMode = themeMode;
+  document.documentElement.style.colorScheme = effective;
+  el.themeLabel.textContent = meta.shortLabel;
+  el.themeToggle.title = meta.tooltip;
+  el.themeToggle.setAttribute('aria-label', meta.tooltip);
+
+  if (persist) {
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, themeMode);
+    } catch {}
+  }
 }
 
 function selectedProviders(options) {
@@ -90,59 +159,28 @@ function selectedProviders(options) {
   );
 }
 
-function normalizePolicy(raw) {
-  const src = raw && typeof raw === 'object' ? raw : {};
-  const limit = positiveInt(src.measuredLimit, DEFAULT_POLICY.measuredLimit);
-  return {
-    measuredLimit: limit >= 6 ? limit : DEFAULT_POLICY.measuredLimit,
-    primaryMetric: Object.hasOwn(METRIC_LABELS, src.primaryMetric)
-      ? src.primaryMetric
-      : DEFAULT_POLICY.primaryMetric,
-    maxBlockTextBytes: positiveInt(src.maxBlockTextBytes, DEFAULT_POLICY.maxBlockTextBytes),
-    hardTotalItems: positiveInt(src.hardTotalItems, null),
-    hardSingleMsgBytes: positiveInt(src.hardSingleMsgBytes, null),
-    hardBodyBytes: positiveInt(src.hardBodyBytes, null),
-    hardTokenLimit: positiveInt(src.hardTokenLimit, null),
-  };
+function withTimeout(promise, ms = BRIDGE_TIMEOUT_MS) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('timeout')), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
 }
 
-function policiesEqual(a, b) {
-  return Object.keys(DEFAULT_POLICY).every((key) => a[key] === b[key]);
+function providerChanges() {
+  const ids = new Set([...savedProviders, ...draftProviders]);
+  const changes = [];
+  for (const id of ids) {
+    const now = draftProviders.has(id);
+    if (now !== savedProviders.has(id)) changes.push([id, now]);
+  }
+  return changes;
 }
 
-function isPolicyCustomized(policy) {
-  return !policiesEqual(policy, DEFAULT_POLICY);
-}
-
-function serializePolicy(policy) {
-  const out = {};
-  if (policy.measuredLimit !== DEFAULT_POLICY.measuredLimit) out.measuredLimit = policy.measuredLimit;
-  if (policy.primaryMetric !== DEFAULT_POLICY.primaryMetric) out.primaryMetric = policy.primaryMetric;
-  if (policy.maxBlockTextBytes !== DEFAULT_POLICY.maxBlockTextBytes) out.maxBlockTextBytes = policy.maxBlockTextBytes;
-  if (policy.hardTotalItems) out.hardTotalItems = policy.hardTotalItems;
-  if (policy.hardSingleMsgBytes) out.hardSingleMsgBytes = policy.hardSingleMsgBytes;
-  if (policy.hardBodyBytes) out.hardBodyBytes = policy.hardBodyBytes;
-  if (policy.hardTokenLimit) out.hardTokenLimit = policy.hardTokenLimit;
-  return out;
-}
-
-function derivePreview(policy) {
-  const limit = Math.max(6, policy.measuredLimit);
-  const safePeak = Math.max(3, Math.floor(limit * 0.65));
-  const hardPeak = Math.max(safePeak, Math.min(limit - 1, Math.floor(limit * 0.9)));
-  const keepMin = Math.min(Math.max(2, Math.floor(limit * 0.25)), Math.max(2, safePeak - 1));
-  const keepFloor = Math.min(keepMin, Math.max(2, Math.floor(limit * 0.15)));
-  const blockSize = Math.max(1, safePeak - keepMin);
-  const anchorBytes = Math.min(
-    12 * 1024,
-    Math.floor(policy.maxBlockTextBytes * 0.5),
-    policy.hardSingleMsgBytes ?? Number.MAX_SAFE_INTEGER
-  );
-  return { limit, safePeak, hardPeak, keepMin, keepFloor, blockSize, anchorBytes };
-}
-
-function changedProviders() {
-  return [...rowControls].filter(([id, ctrl]) => ctrl.input.checked !== savedProviders.has(id));
+function totalDirtyCount() {
+  return providerChanges().length + (policiesEqual(draftPolicy, savedPolicy) ? 0 : 1);
 }
 
 function optionalInputValid(inputEl) {
@@ -225,7 +263,16 @@ function renderPolicySummary() {
   el.legTrigger.textContent = String(p.safePeak);
   el.legHard.textContent = String(p.hardPeak);
   el.legAnchor.textContent = anchorKb;
+  el.tickBlock.textContent = `冻结窗 ${p.blockSize}`;
+  el.tickTrigger.textContent = `触发线 ${p.safePeak}`;
+  el.tickHard.textContent = `硬峰 ${p.hardPeak}`;
+  el.tickLimit.textContent = `上限 ${p.limit}`;
   el.policyBadge.hidden = !isPolicyCustomized(validPolicy);
+
+  const activePreset = matchingPresetId(validPolicy);
+  for (const btn of el.presetButtons) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.preset === activePreset));
+  }
 
   const hardW = Math.round((p.hardPeak / p.limit) * 1000);
   const blockW = Math.max(20, Math.round((p.blockSize / p.limit) * 1000));
@@ -237,62 +284,12 @@ function renderPolicySummary() {
   el.barKeep.setAttribute('width', String(keepW));
 }
 
-function totalDirtyCount() {
-  const provDiff = changedProviders().length;
-  const polDiff = policiesEqual(draftPolicy, savedPolicy) ? 0 : 1;
-  return provDiff + polDiff;
-}
-
 function setStatus(message, tone = 'idle') {
   el.status.textContent = message;
   el.actionBar.classList.remove('is-ok', 'is-dirty', 'is-error');
   if (tone === 'ok') el.actionBar.classList.add('is-ok');
   else if (tone === 'dirty') el.actionBar.classList.add('is-dirty');
   else if (tone === 'error') el.actionBar.classList.add('is-error');
-}
-
-function updateUIState(statusOverride = null) {
-  const enabled = [...rowControls.values()].filter((c) => c.input.checked).length;
-  const total = rowControls.size;
-  el.count.textContent = loadFailed ? '读取失败' : `已启用 ${enabled} / ${total}`;
-  el.statPill.classList.toggle('is-active', !loadFailed && enabled > 0);
-
-  for (const [id, ctrl] of rowControls) {
-    const isChecked = ctrl.input.checked;
-    const isDirty = isChecked !== savedProviders.has(id);
-    ctrl.item.classList.toggle('is-enabled', isChecked);
-    ctrl.item.classList.toggle('is-dirty', isDirty);
-    ctrl.dirtyTag.hidden = !isDirty;
-    ctrl.input.setAttribute('aria-checked', String(isChecked));
-  }
-
-  const dirty = totalDirtyCount();
-  const invalid = hasInvalidPolicyInput();
-  el.discard.hidden = dirty === 0 || loading || saving;
-  el.save.disabled = loading || saving || dirty === 0 || invalid;
-  el.selectAll.disabled = loading || saving || total === 0 || enabled === total;
-  el.clearAll.disabled = loading || saving || enabled === 0;
-  el.refresh.disabled = loading || saving;
-  el.refresh.classList.toggle('is-spinning', loading);
-
-  if (statusOverride) {
-    setStatus(statusOverride.text, statusOverride.tone);
-  } else if (!loading && !saving && !loadFailed) {
-    if (invalid) setStatus('请先修正策略参数中的无效数值', 'error');
-    else if (dirty > 0) setStatus(`有 ${dirty} 项未保存更改`, 'dirty');
-    else setStatus('所有配置已同步', 'idle');
-  }
-}
-
-function applyFilter() {
-  const q = query.trim().toLowerCase();
-  let visible = 0;
-  for (const ctrl of rowControls.values()) {
-    const match = !q || ctrl.searchText.includes(q);
-    ctrl.item.hidden = !match;
-    if (match) visible++;
-  }
-  el.noMatch.hidden = !(rowControls.size > 0 && visible === 0);
 }
 
 function avatarGlyph(name) {
@@ -306,106 +303,240 @@ function avatarGlyph(name) {
   return first.toUpperCase();
 }
 
-function renderProviders() {
-  el.list.replaceChildren();
-  rowControls.clear();
-
-  const names = new Map(providers.map(({ id, name }) => [id, name || id]));
-  for (const id of savedProviders) {
-    if (!names.has(id)) names.set(id, id);
-  }
-  const activeIds = new Set(providers.map(({ id }) => id));
-
-  for (const [id, name] of names) {
-    const missing = !activeIds.has(id);
-    const li = document.createElement('li');
-    li.className = missing ? 'provider-item is-missing' : 'provider-item';
-
-    const label = document.createElement('label');
-    label.className = 'provider-row';
-
-    const left = document.createElement('div');
-    left.className = 'provider-left';
-
-    const avatar = document.createElement('span');
-    avatar.className = 'avatar';
-    avatar.setAttribute('aria-hidden', 'true');
-    avatar.textContent = avatarGlyph(name);
-
-    const info = document.createElement('div');
-    info.className = 'provider-info';
-
-    const nameLine = document.createElement('div');
-    nameLine.className = 'provider-name-line';
-
-    const title = document.createElement('strong');
-    title.className = 'provider-name';
-    title.textContent = name;
-
-    const dirtyTag = document.createElement('span');
-    dirtyTag.className = 'tag tag-dirty';
-    dirtyTag.textContent = '未保存';
-    dirtyTag.hidden = true;
-
-    nameLine.append(title, dirtyTag);
-
-    if (missing) {
-      const missingTag = document.createElement('span');
-      missingTag.className = 'tag tag-missing';
-      missingTag.textContent = '列表外残留';
-      nameLine.append(missingTag);
-    }
-
-    const detail = document.createElement('small');
-    detail.className = 'provider-id';
-    detail.textContent = missing ? `${id} · 当前供应商列表未显示` : id;
-    detail.hidden = !missing && name === id;
-
-    info.append(nameLine, detail);
-    left.append(avatar, info);
-
-    const switchWrap = document.createElement('span');
-    switchWrap.className = 'switch';
-
-    const input = document.createElement('input');
-    input.className = 'switch-input';
-    input.type = 'checkbox';
-    input.setAttribute('role', 'switch');
-    input.checked = savedProviders.has(id);
-    input.addEventListener('change', () => updateUIState());
-
-    const track = document.createElement('span');
-    track.className = 'switch-track';
-    track.setAttribute('aria-hidden', 'true');
-
-    switchWrap.append(input, track);
-    label.append(left, switchWrap);
-    li.append(label);
-    el.list.append(li);
-
-    rowControls.set(id, {
-      item: li,
-      input,
-      dirtyTag,
-      searchText: `${name} ${id}`.toLowerCase(),
-    });
-  }
-
-  const hasItems = rowControls.size > 0;
-  el.skeleton.hidden = true;
-  el.errorState.hidden = true;
-  el.list.hidden = !hasItems;
-  el.empty.hidden = hasItems;
-  el.toolbar.hidden = !hasItems;
-  el.searchWrap.hidden = rowControls.size < 4;
-
-  applyFilter();
-  updateUIState();
+function createGroupHeader(title, count) {
+  const li = document.createElement('li');
+  li.className = 'provider-group-header';
+  li.setAttribute('role', 'presentation');
+  const left = document.createElement('span');
+  left.textContent = title;
+  const right = document.createElement('span');
+  right.textContent = `${count} 项`;
+  li.append(left, right);
+  return li;
 }
 
-function setControlsDisabled(disabled) {
-  for (const ctrl of rowControls.values()) ctrl.input.disabled = disabled;
+function createProviderRow(row) {
+  const li = document.createElement('li');
+  li.className = 'provider-item';
+  if (row.dirtyKind === 'enable') li.classList.add('is-pending-on');
+  else if (row.dirtyKind === 'disable') li.classList.add('is-pending-off');
+  else if (row.checked) li.classList.add('is-enabled');
+  if (row.missing) li.classList.add('is-missing');
+
+  const label = document.createElement('label');
+  label.className = 'provider-row';
+
+  const left = document.createElement('div');
+  left.className = 'provider-left';
+
+  const avatar = document.createElement('span');
+  avatar.className = 'avatar';
+  avatar.setAttribute('aria-hidden', 'true');
+  avatar.textContent = avatarGlyph(row.name);
+
+  const info = document.createElement('div');
+  info.className = 'provider-info';
+
+  const nameLine = document.createElement('div');
+  nameLine.className = 'provider-name-line';
+
+  const title = document.createElement('strong');
+  title.className = 'provider-name';
+  title.textContent = row.name;
+  nameLine.append(title);
+
+  if (row.dirtyKind === 'enable') {
+    const tag = document.createElement('span');
+    tag.className = 'tag tag-pending-on';
+    tag.textContent = '待开启';
+    nameLine.append(tag);
+  } else if (row.dirtyKind === 'disable') {
+    const tag = document.createElement('span');
+    tag.className = 'tag tag-pending-off';
+    tag.textContent = '待关闭';
+    nameLine.append(tag);
+  } else if (row.checked) {
+    const tag = document.createElement('span');
+    tag.className = 'tag tag-on';
+    tag.textContent = '已开启';
+    nameLine.append(tag);
+  }
+
+  if (row.missing) {
+    const missingTag = document.createElement('span');
+    missingTag.className = 'tag tag-missing';
+    missingTag.textContent = '列表外残留';
+    nameLine.append(missingTag);
+  }
+
+  const detail = document.createElement('small');
+  detail.className = 'provider-id';
+  detail.textContent = row.missing ? `${row.id} · 当前供应商列表未显示` : row.id;
+  detail.hidden = !row.missing && row.name === row.id;
+
+  info.append(nameLine, detail);
+  left.append(avatar, info);
+
+  const switchWrap = document.createElement('span');
+  switchWrap.className = 'switch';
+
+  const input = document.createElement('input');
+  input.className = 'switch-input';
+  input.type = 'checkbox';
+  input.dataset.providerId = row.id;
+  input.setAttribute('role', 'switch');
+  input.setAttribute('aria-label', `${row.name}（${row.id}）历史冻结开关`);
+  input.checked = row.checked;
+  input.setAttribute('aria-checked', String(row.checked));
+  input.disabled = loading || saving;
+  input.addEventListener('change', () => {
+    if (input.checked) draftProviders.add(row.id);
+    else draftProviders.delete(row.id);
+    renderView({ focusProviderId: row.id });
+  });
+
+  const track = document.createElement('span');
+  track.className = 'switch-track';
+  track.setAttribute('aria-hidden', 'true');
+
+  switchWrap.append(input, track);
+  label.append(left, switchWrap);
+  li.append(label);
+  return li;
+}
+
+function buildDirtyStatusText(counts, policyDirty) {
+  const parts = [];
+  if (counts.enableDiffCount > 0) parts.push(`待开启 ${counts.enableDiffCount}`);
+  if (counts.disableDiffCount > 0) parts.push(`待关闭 ${counts.disableDiffCount}`);
+  if (policyDirty) parts.push('策略参数已修改');
+  const total = counts.dirtyCount + (policyDirty ? 1 : 0);
+  return parts.length > 0
+    ? `有 ${total} 项未保存更改（${parts.join(' · ')}）`
+    : `有 ${total} 项未保存更改`;
+}
+
+function renderView({ statusOverride = null, focusProviderId = null } = {}) {
+  const view = buildProviderRows({
+    providers,
+    savedSet: savedProviders,
+    draftSet: draftProviders,
+    anchorSet: anchorProviders,
+    pinEnabledFirst,
+    filterMode,
+    query,
+  });
+
+  if (filterMode === 'dirty' && view.counts.dirtyCount === 0) {
+    filterMode = 'all';
+    return renderView({ statusOverride, focusProviderId });
+  }
+  lastView = view;
+
+  const { counts, visibleRows, showGroupHeaders, visiblePinned, visibleRest } = view;
+  const hasItems = counts.totalCount > 0;
+  const narrowed = filterMode !== 'all' || query.trim() !== '';
+
+  el.count.textContent = loadFailed ? '读取失败' : `已启用 ${counts.enabledCount} / ${counts.totalCount}`;
+  el.statPill.classList.toggle('is-active', !loadFailed && counts.enabledCount > 0);
+
+  el.countAll.textContent = String(counts.totalCount);
+  el.countEnabled.textContent = String(counts.enabledCount);
+  el.countDisabled.textContent = String(counts.disabledCount);
+  el.countDirty.textContent = String(counts.dirtyCount);
+  el.filterDirtyBtn.hidden = counts.dirtyCount === 0;
+
+  for (const btn of el.filterButtons) {
+    btn.setAttribute('aria-selected', String(btn.dataset.filter === filterMode));
+    btn.disabled = loading || saving;
+  }
+
+  el.pinEnabled.setAttribute('aria-pressed', String(pinEnabledFirst));
+  el.pinEnabled.disabled = loading || saving || !hasItems;
+  el.searchClear.hidden = query.length === 0;
+
+  if (narrowed && hasItems) {
+    el.visibleHint.textContent = `显示 ${visibleRows.length} / ${counts.totalCount}`;
+    el.visibleHint.hidden = false;
+  } else {
+    el.visibleHint.hidden = true;
+  }
+
+  el.list.replaceChildren();
+  if (hasItems && !loadFailed) {
+    const frag = document.createDocumentFragment();
+    let insertedPinnedHeader = false;
+    let insertedRestHeader = false;
+
+    for (const row of visibleRows) {
+      if (showGroupHeaders) {
+        if (row.pinnedGroup === 'pinned' && !insertedPinnedHeader) {
+          frag.append(createGroupHeader('已开启', visiblePinned));
+          insertedPinnedHeader = true;
+        } else if (row.pinnedGroup === 'rest' && !insertedRestHeader) {
+          frag.append(createGroupHeader('其他供应商', visibleRest));
+          insertedRestHeader = true;
+        }
+      }
+      frag.append(createProviderRow(row));
+    }
+    el.list.append(frag);
+  }
+
+  const showNoMatch = hasItems && !loadFailed && visibleRows.length === 0;
+  if (showNoMatch) {
+    if (filterMode === 'enabled' && !query.trim()) {
+      el.noMatchTitle.textContent = '当前没有已开启的供应商';
+      el.noMatchSub.textContent = '切换到「全部」或「未开启」即可勾选需要历史冻结的供应商。';
+    } else if (filterMode === 'disabled' && !query.trim()) {
+      el.noMatchTitle.textContent = '全部供应商均已开启';
+      el.noMatchSub.textContent = '当前列表中没有处于关闭状态的供应商。';
+    } else {
+      el.noMatchTitle.textContent = '没有匹配的供应商';
+      el.noMatchSub.textContent = '换个关键词试试，或点击下方按钮重置筛选条件。';
+    }
+  }
+
+  el.skeleton.hidden = !loading || hasLoadedOnce;
+  el.errorState.hidden = !loadFailed;
+  el.empty.hidden = loading || loadFailed || hasItems;
+  el.toolbar.hidden = loadFailed || !hasItems;
+  el.list.hidden = loading && !hasLoadedOnce ? true : (loadFailed || !hasItems || showNoMatch);
+  el.noMatch.hidden = !showNoMatch;
+
+  const visibleEnabledCount = visibleRows.filter((row) => row.checked).length;
+  el.selectAll.textContent = narrowed ? '开启当前' : '全开';
+  el.clearAll.textContent = narrowed ? '关闭当前' : '全关';
+  el.selectAll.disabled = loading || saving || visibleRows.length === 0 || visibleEnabledCount === visibleRows.length;
+  el.clearAll.disabled = loading || saving || visibleEnabledCount === 0;
+
+  const policyDirty = !policiesEqual(draftPolicy, savedPolicy);
+  const dirty = counts.dirtyCount + (policyDirty ? 1 : 0);
+  const invalid = hasInvalidPolicyInput();
+
+  el.discard.hidden = dirty === 0 || loading || saving;
+  el.save.disabled = loading || saving || dirty === 0 || invalid;
+  el.refresh.disabled = loading || saving;
+  el.refresh.classList.toggle('is-spinning', loading);
+
+  if (statusOverride) {
+    setStatus(statusOverride.text, statusOverride.tone);
+  } else if (!loading && !saving && !loadFailed) {
+    if (invalid) setStatus('请先修正策略参数中的无效数值', 'error');
+    else if (dirty > 0) setStatus(buildDirtyStatusText(counts, policyDirty), 'dirty');
+    else setStatus('所有配置已同步', 'idle');
+  }
+
+  if (focusProviderId) {
+    const target = [...el.list.querySelectorAll('input.switch-input')]
+      .find((input) => input.dataset.providerId === focusProviderId);
+    target?.focus({ preventScroll: true });
+  }
+}
+
+function setPolicyControlsDisabled(disabled) {
   for (const btn of el.metricButtons) btn.disabled = disabled;
+  for (const btn of el.presetButtons) btn.disabled = disabled;
   el.optLimit.disabled = disabled;
   el.optBlockKb.disabled = disabled;
   el.optHardItems.disabled = disabled;
@@ -415,108 +546,102 @@ function setControlsDisabled(disabled) {
   el.resetPolicy.disabled = disabled;
 }
 
-async function load(force = false) {
+async function load({ preserveDraft = false } = {}) {
   if (loading || saving) return;
-  if (!force && totalDirtyCount() > 0) {
-    setStatus('有未保存更改，请先保存或放弃后再刷新', 'dirty');
-    return;
-  }
+  const keepDraft = preserveDraft && hasLoadedOnce && totalDirtyCount() > 0;
 
   loading = true;
   loadFailed = false;
-  setControlsDisabled(true);
-  if (rowControls.size === 0) {
-    el.skeleton.hidden = false;
-    el.list.hidden = true;
-    el.empty.hidden = true;
-    el.errorState.hidden = true;
-  }
-  updateUIState({ text: '正在读取供应商…', tone: 'idle' });
+  setPolicyControlsDisabled(true);
+  renderView({ statusOverride: { text: '正在读取供应商…', tone: 'idle' } });
 
   let finalStatus = { text: '所有配置已同步', tone: 'idle' };
   try {
     if (typeof magpie === 'undefined') throw new Error('Magpie bridge unavailable');
-    await magpie.ready;
-    const [available, options] = await Promise.all([
-      magpie.read('providers:list'),
-      magpie.options.get(),
-    ]);
+    await withTimeout(magpie.ready);
+    const [available, options] = await withTimeout(
+      Promise.all([
+        magpie.read('providers:list'),
+        keepDraft ? Promise.resolve(null) : magpie.options.get(),
+      ])
+    );
     providers = Array.isArray(available) ? available : [];
-    savedProviders = selectedProviders(options);
-    savedPolicy = normalizePolicy(options?.policy);
-    draftPolicy = { ...savedPolicy };
-    writePolicyInputs(draftPolicy);
-    renderProviders();
+    if (!keepDraft) {
+      savedProviders = selectedProviders(options);
+      draftProviders = new Set(savedProviders);
+      anchorProviders = new Set(savedProviders);
+      savedPolicy = normalizePolicy(options?.policy);
+      draftPolicy = { ...savedPolicy };
+      writePolicyInputs(draftPolicy);
+      finalStatus = hasLoadedOnce
+        ? { text: '供应商列表已刷新', tone: 'ok' }
+        : { text: '所有配置已同步', tone: 'idle' };
+    } else {
+      finalStatus = { text: '已刷新供应商列表（未保存草稿已保留）', tone: 'dirty' };
+    }
+    hasLoadedOnce = true;
   } catch {
-    loadFailed = true;
-    el.skeleton.hidden = true;
-    el.list.hidden = true;
-    el.empty.hidden = true;
-    el.toolbar.hidden = true;
-    el.errorState.hidden = false;
-    finalStatus = { text: '读取失败，请点击重新读取', tone: 'error' };
+    loadFailed = !hasLoadedOnce;
+    finalStatus = { text: '读取失败，请点击重新读取或刷新重试', tone: 'error' };
   } finally {
     loading = false;
-    setControlsDisabled(false);
-    updateUIState(finalStatus);
+    setPolicyControlsDisabled(false);
+    renderView({ statusOverride: finalStatus });
   }
 }
 
 async function saveChanges() {
   if (loading || saving || totalDirtyCount() === 0 || hasInvalidPolicyInput()) return;
-  const provChanges = changedProviders();
+  const provChanges = providerChanges();
   const policyChanged = !policiesEqual(draftPolicy, savedPolicy);
 
   saving = true;
-  setControlsDisabled(true);
+  setPolicyControlsDisabled(true);
   el.saveSpinner.hidden = false;
   el.saveLabel.textContent = '保存中…';
-  updateUIState({ text: '正在保存配置…', tone: 'idle' });
+  renderView({ statusOverride: { text: '正在保存配置…', tone: 'idle' } });
 
   let finalStatus = { text: '已保存，对后续请求立即生效', tone: 'ok' };
   try {
-    const latest = (await magpie.options.get()) || {};
+    const latest = (await withTimeout(magpie.options.get())) || {};
     const enabled = selectedProviders(latest);
-    for (const [id, ctrl] of provChanges) {
-      if (ctrl.input.checked) enabled.add(id);
+    for (const [id, checked] of provChanges) {
+      if (checked) enabled.add(id);
       else enabled.delete(id);
     }
 
     const nextOptions = { ...latest, providers: [...enabled] };
     if (policyChanged) {
       const serialized = serializePolicy(draftPolicy);
-      if (Object.keys(serialized).length > 0) {
-        nextOptions.policy = serialized;
-      } else {
-        delete nextOptions.policy;
-      }
+      if (Object.keys(serialized).length > 0) nextOptions.policy = serialized;
+      else delete nextOptions.policy;
     }
 
-    const updated = await magpie.options.set(nextOptions);
+    const updated = await withTimeout(magpie.options.set(nextOptions));
     savedProviders = selectedProviders(updated);
+    draftProviders = new Set(savedProviders);
+    anchorProviders = new Set(savedProviders);
     savedPolicy = normalizePolicy(updated?.policy);
     draftPolicy = { ...savedPolicy };
     writePolicyInputs(draftPolicy);
-    renderProviders();
   } catch {
     finalStatus = { text: '保存失败，当前更改已保留，请重试', tone: 'error' };
   } finally {
     saving = false;
     el.saveSpinner.hidden = true;
     el.saveLabel.textContent = '保存更改';
-    setControlsDisabled(false);
-    updateUIState(finalStatus);
+    setPolicyControlsDisabled(false);
+    renderView({ statusOverride: finalStatus });
   }
 }
 
 function discardChanges() {
   if (loading || saving) return;
-  for (const [id, ctrl] of rowControls) {
-    ctrl.input.checked = savedProviders.has(id);
-  }
+  draftProviders = new Set(savedProviders);
+  anchorProviders = new Set(savedProviders);
   draftPolicy = { ...savedPolicy };
   writePolicyInputs(draftPolicy);
-  updateUIState({ text: '已还原未保存的更改', tone: 'idle' });
+  renderView({ statusOverride: { text: '已还原未保存的更改', tone: 'idle' } });
 }
 
 function wireAccordion(trigger, panel) {
@@ -530,24 +655,79 @@ function wireAccordion(trigger, panel) {
 wireAccordion(el.policyToggle, el.policyPanel);
 wireAccordion(el.proxyToggle, el.proxyPanel);
 
+el.themeToggle.addEventListener('click', () => {
+  const systemDark = Boolean(colorSchemeMedia?.matches);
+  applyTheme(nextThemeMode(themeMode, systemDark), { persist: true });
+});
+
+colorSchemeMedia?.addEventListener?.('change', () => {
+  if (themeMode === 'auto') applyTheme('auto', { persist: false });
+});
+
+for (const btn of el.filterButtons) {
+  btn.addEventListener('click', () => {
+    const next = normalizeFilterMode(btn.dataset.filter);
+    if (next === filterMode) return;
+    filterMode = next;
+    anchorProviders = new Set(draftProviders);
+    renderView();
+  });
+}
+
+el.pinEnabled.addEventListener('click', () => {
+  pinEnabledFirst = !pinEnabledFirst;
+  anchorProviders = new Set(draftProviders);
+  try {
+    localStorage.setItem(PIN_STORAGE_KEY, String(pinEnabledFirst));
+  } catch {}
+  renderView();
+});
+
 el.search.addEventListener('input', () => {
   query = el.search.value;
-  applyFilter();
+  renderView();
+});
+
+el.searchClear.addEventListener('click', () => {
+  query = '';
+  el.search.value = '';
+  renderView();
+  el.search.focus();
+});
+
+el.resetFilter.addEventListener('click', () => {
+  query = '';
+  el.search.value = '';
+  filterMode = 'all';
+  anchorProviders = new Set(draftProviders);
+  renderView();
 });
 
 el.selectAll.addEventListener('click', () => {
-  for (const ctrl of rowControls.values()) {
-    if (!ctrl.item.hidden) ctrl.input.checked = true;
-  }
-  updateUIState();
+  if (!lastView) return;
+  for (const row of lastView.visibleRows) draftProviders.add(row.id);
+  renderView();
 });
 
 el.clearAll.addEventListener('click', () => {
-  for (const ctrl of rowControls.values()) {
-    if (!ctrl.item.hidden) ctrl.input.checked = false;
-  }
-  updateUIState();
+  if (!lastView) return;
+  for (const row of lastView.visibleRows) draftProviders.delete(row.id);
+  renderView();
 });
+
+for (const btn of el.presetButtons) {
+  btn.addEventListener('click', () => {
+    const preset = POLICY_PRESETS.find((item) => item.id === btn.dataset.preset);
+    if (!preset) return;
+    draftPolicy = {
+      ...draftPolicy,
+      primaryMetric: 'model_turns',
+      measuredLimit: preset.limit,
+    };
+    writePolicyInputs(draftPolicy);
+    renderView();
+  });
+}
 
 for (const btn of el.metricButtons) {
   btn.addEventListener('click', () => {
@@ -556,7 +736,7 @@ for (const btn of el.metricButtons) {
       other.setAttribute('aria-checked', String(other === btn));
     }
     renderPolicySummary();
-    updateUIState();
+    renderView();
   });
 }
 
@@ -564,14 +744,14 @@ for (const input of [el.optLimit, el.optBlockKb, el.optHardItems, el.optHardMsg,
   input.addEventListener('input', () => {
     readDraftPolicyFromInputs();
     renderPolicySummary();
-    updateUIState();
+    renderView();
   });
 }
 
 el.resetPolicy.addEventListener('click', () => {
   draftPolicy = { ...DEFAULT_POLICY };
   writePolicyInputs(draftPolicy);
-  updateUIState();
+  renderView();
 });
 
 for (const chip of el.copyChips) {
@@ -597,21 +777,38 @@ for (const chip of el.copyChips) {
 
 el.save.addEventListener('click', saveChanges);
 el.discard.addEventListener('click', discardChanges);
-el.retry.addEventListener('click', () => load(true));
-el.refresh.addEventListener('click', () => load(false));
+el.retry.addEventListener('click', () => load({ preserveDraft: false }));
+el.refresh.addEventListener('click', () => load({ preserveDraft: true }));
 
 document.addEventListener('keydown', (event) => {
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
     event.preventDefault();
     saveChanges();
+    return;
+  }
+  const tag = event.target?.tagName;
+  const isEditing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || event.target?.isContentEditable;
+  if (event.key === '/' && !isEditing && !el.toolbar.hidden) {
+    event.preventDefault();
+    el.search.focus();
+    el.search.select();
+    return;
+  }
+  if (event.key === 'Escape' && document.activeElement === el.search && query.length > 0) {
+    event.preventDefault();
+    query = '';
+    el.search.value = '';
+    renderView();
   }
 });
 
 if (typeof magpie !== 'undefined') {
   magpie.onVisibility?.((visible) => {
-    if (visible) load(false);
+    if (visible) load({ preserveDraft: true });
   });
 }
 
-renderPolicySummary();
-load(true);
+  applyTheme(themeMode, { persist: false });
+  renderPolicySummary();
+  load({ preserveDraft: false });
+})();
